@@ -5,10 +5,11 @@ pub const TRAJECTORY_KEY: &str = "cev/planning/ref_trajectory";
 pub const POSE_KEY: &str = "cev/localization/pose";
 pub const GOAL_KEY: &str = "cev/commands/goal";
 
-/// Half of the merceves width. Pose centers inside this square of an obstacle collide.
-pub const INSCRIBED_RADIUS_M: f64 = 0.31;
+/// Half of the merceves width (0.31 m) plus 0.14 m of margin. Pose centers inside
+/// this square of an obstacle are lethal. Above ~0.6 m a 2 m hallway seals shut.
+pub const INSCRIBED_RADIUS_M: f64 = 0.45;
 /// Past the lethal square, cell cost falls from 252 to 1 over this distance.
-pub const DECAY_M: f64 = 0.5;
+pub const DECAY_M: f64 = 0.8;
 
 // Must match pure_pursuit/src/config.rs (WHEELBASE, MAX_STEERING_ANGLE).
 pub const WHEELBASE_M: f64 = 0.66;
