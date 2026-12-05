@@ -16,4 +16,6 @@ path = "src/bin/a_star.rs"
 zenoh = "1.0.0"
 tokio = { version = "1.0", features = ["full"] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+prost.workspace = true
+cev-interfaces.workspace = true
+cev-config.workspace = true

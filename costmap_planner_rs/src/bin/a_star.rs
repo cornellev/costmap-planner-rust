@@ -1,4 +1,5 @@
 use costmap_planner_rs::extract::{Costmap, Grid, costmap_to_grid, decode_costmap, inflate};
+use prost::Message;
 use serde::Deserialize;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
@@ -158,7 +159,7 @@ fn build_trajectory(path: &[(usize, usize)], costmap: &Costmap) -> Vec<loc::Pose
 }
 
 fn min_turn_radius() -> f64 {
-    config::WHEELBASE_M / config::MAX_STEER_RAD.tan()
+    config::wheelbase_m() / config::max_steer_rad().tan()
 }
 
 fn wrap_angle(angle: f64) -> f64 {
@@ -329,7 +330,7 @@ fn fillet_corner(
     let Some(dir) = outward_unit(a, b, c) else {
         eprintln!(
             "turn is tighter than {:.0}°",
-            config::MAX_STEER_RAD.to_degrees()
+            config::max_steer_rad().to_degrees()
         );
         return None;
     };
@@ -344,7 +345,7 @@ fn fillet_corner(
     }
     eprintln!(
         "turn is tighter than {:.0}°",
-        config::MAX_STEER_RAD.to_degrees()
+        config::max_steer_rad().to_degrees()
     );
     None
 }
@@ -407,7 +408,7 @@ fn plan_once(msg: &Costmap, pose: &loc::Pose, goal: Goal) -> Option<Vec<loc::Pos
     inflate(
         &mut grid,
         msg.resolution,
-        config::INSCRIBED_RADIUS_M,
+        config::inscribed_radius_m(),
         config::DECAY_M,
     );
     let (px, py) = (pose.get_location().x(), pose.get_location().y());
@@ -428,6 +429,56 @@ fn plan_once(msg: &Costmap, pose: &loc::Pose, goal: Goal) -> Option<Vec<loc::Pos
     Some(snap_start_to_pose(poses, pose, msg.resolution))
 }
 
+fn goal_from(msg: &cev_interfaces::Goal) -> Option<Goal> {
+    let pose = msg.pose.as_ref()?;
+    let point = pose.position.as_ref()?;
+    (point.x.is_finite() && point.y.is_finite()).then_some(Goal {
+        longitude: point.x,
+        latitude: point.y,
+    })
+}
+
+fn pose_from(msg: &cev_interfaces::VehicleState) -> Option<loc::Pose> {
+    let pose = msg.pose.as_ref()?;
+    let point = pose.position.as_ref()?;
+    (point.x.is_finite() && point.y.is_finite() && pose.heading.is_finite())
+        .then(|| loc::Pose::new(point.x, point.y, pose.heading))
+}
+
+fn encode_path(poses: &[loc::Pose]) -> Vec<u8> {
+    let last = poses.len().saturating_sub(1);
+    let points = poses
+        .iter()
+        .enumerate()
+        .map(|(i, pose)| cev_interfaces::PathPoint {
+            pose: Some(cev_interfaces::Pose2 {
+                position: Some(cev_interfaces::Point2 {
+                    x: pose.get_location().x(),
+                    y: pose.get_location().y(),
+                }),
+                heading: pose.get_heading(),
+            }),
+            speed_mps: if i == last { 0.0 } else { config::CRUISE_MPS },
+            steering_rad: 0.0,
+            time_s: 0.0,
+        })
+        .collect();
+    cev_interfaces::Path {
+        header: Some(cev_interfaces::Header {
+            stamp_ns: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0),
+            frame_id: "world".into(),
+            seq: 0,
+        }),
+        points,
+        reaches_goal: true,
+        cost: 0.0,
+    }
+    .encode_to_vec()
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     println!("opening zenoh session pls work");
@@ -446,9 +497,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     eprintln!("pose subscription error: {:?}", result);
                     break;
                 };
-                match serde_json::from_slice::<loc::Pose>(&sample.payload().to_bytes()) {
-                    Ok(p) => pose = Some(p),
-                    Err(e) => eprintln!("failed to deserialize pose: {e}"),
+                match cev_interfaces::VehicleState::decode(sample.payload().to_bytes().as_ref())
+                    .ok()
+                    .and_then(|msg| pose_from(&msg))
+                {
+                    Some(p) => pose = Some(p),
+                    None => eprintln!("failed to decode vehicle state"),
                 }
             }
             result = goal_sub.recv_async() => {
@@ -456,10 +510,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     eprintln!("goal subscription error: {:?}", result);
                     break;
                 };
-                match serde_json::from_slice::<Goal>(&sample.payload().to_bytes()) {
-                    Ok(g) if g.latitude.is_finite() && g.longitude.is_finite() => goal = Some(g),
-                    Ok(_) => eprintln!("goal has non-finite latitude/longitude"),
-                    Err(e) => eprintln!("failed to deserialize goal: {e}"),
+                match cev_interfaces::Goal::decode(sample.payload().to_bytes().as_ref())
+                    .ok()
+                    .and_then(|msg| goal_from(&msg))
+                {
+                    Some(g) => goal = Some(g),
+                    None => eprintln!("failed to decode goal"),
                 }
             }
             result = costmap_sub.recv_async() => {
@@ -493,8 +549,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     eprintln!("no path");
                     continue;
                 };
-                let payload = serde_json::to_vec(&trajectory)?;
-                session.put(config::TRAJECTORY_KEY, payload).await?;
+                session.put(config::TRAJECTORY_KEY, encode_path(&trajectory)).await?;
             }
         }
     }
@@ -504,6 +559,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
 #[cfg(test)]
 mod tests {
+    use prost::Message;
     use super::*;
 
     fn map() -> Costmap {
@@ -605,6 +661,37 @@ mod tests {
         );
         let end = xy.last().unwrap();
         assert!((end.0 - 9.025).abs() < 1e-6 && (end.1 - 9.025).abs() < 1e-6);
+    }
+
+    #[test]
+    fn goal_message_is_east_north() {
+        let msg = cev_interfaces::Goal {
+            header: None,
+            pose: Some(cev_interfaces::Pose2 {
+                position: Some(cev_interfaces::Point2 { x: 3.0, y: 4.0 }),
+                heading: 0.0,
+            }),
+            tolerance_m: 1.0,
+            use_heading: false,
+            heading_tolerance_rad: 0.0,
+        };
+        assert_eq!(goal_from(&msg).unwrap().xy(), (3.0, 4.0));
+        assert!(goal_from(&cev_interfaces::Goal {
+            header: None,
+            pose: None,
+            tolerance_m: 0.0,
+            use_heading: false,
+            heading_tolerance_rad: 0.0,
+        })
+        .is_none());
+    }
+
+    #[test]
+    fn path_stops_at_the_last_point() {
+        let poses = vec![loc::Pose::new(0.0, 0.0, 0.0), loc::Pose::new(1.0, 0.0, 0.0)];
+        let msg = cev_interfaces::Path::decode(encode_path(&poses).as_slice()).unwrap();
+        assert!((msg.points[0].speed_mps - config::CRUISE_MPS).abs() < 1e-9);
+        assert_eq!(msg.points[1].speed_mps, 0.0);
     }
 
     #[test]

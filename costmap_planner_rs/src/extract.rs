@@ -1,3 +1,4 @@
+use prost::Message;
 use std::collections::VecDeque;
 
 pub struct Costmap {
@@ -10,19 +11,21 @@ pub struct Costmap {
 }
 
 pub fn decode_costmap(payload: &[u8]) -> Result<Costmap, &'static str> {
-    let (header, data) = payload
-        .split_first_chunk::<32>()
-        .ok_or("costmap payload is shorter than its 32-byte header")?;
-
-    // Timestamps (bytes 0..8) and the reserved field (bytes 28..32) are unused.
-    // just generally taken from sophia's occupancy grid
+    let msg = cev_interfaces::OccupancyGrid::decode(payload)
+        .map_err(|_| "costmap is not an OccupancyGrid")?;
+    let data = msg.data.to_vec();
+    let cols = msg.size_x as usize;
+    let rows = msg.size_y as usize;
+    if rows.checked_mul(cols) != Some(data.len()) {
+        return Err("costmap length does not match its size");
+    }
     Ok(Costmap {
-        cols: u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize,
-        rows: u32::from_le_bytes([header[12], header[13], header[14], header[15]]) as usize,
-        resolution: f32::from_le_bytes([header[16], header[17], header[18], header[19]]) as f64,
-        origin_x: f32::from_le_bytes([header[20], header[21], header[22], header[23]]) as f64,
-        origin_y: f32::from_le_bytes([header[24], header[25], header[26], header[27]]) as f64,
-        data: data.to_vec(),
+        rows,
+        cols,
+        resolution: msg.resolution_m as f64,
+        origin_x: msg.origin_x as f64,
+        origin_y: msg.origin_y as f64,
+        data,
     })
 }
 
@@ -130,5 +133,21 @@ mod tests {
         inflate(&mut grid, 0.05, 0.31, 0.5);
         // 3 cells * 0.05 m = 0.15 m, the cell at the cone's 0.14 m offset.
         assert_eq!(grid.at(5, 8), 255);
+    }
+
+    #[test]
+    fn decodes_an_occupancy_grid() {
+        let msg = cev_interfaces::OccupancyGrid {
+            header: None,
+            size_x: 2,
+            size_y: 1,
+            resolution_m: 0.05,
+            origin_x: -1.0,
+            origin_y: 2.0,
+            data: vec![0, 254].into(),
+        };
+        let map = decode_costmap(&msg.encode_to_vec()).unwrap();
+        assert_eq!((map.cols, map.rows, map.data), (2, 1, vec![0, 254]));
+        assert!(decode_costmap(&[1, 2, 3]).is_err());
     }
 }
